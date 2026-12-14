@@ -1,10 +1,12 @@
 from contextlib import aclosing
+from datetime import datetime, timedelta
 
 import httpx
 from pytest_httpx import HTTPXMock
 
 from twscrape.accounts_pool import AccountsPool
 from twscrape.queue_client import QueueClient
+from twscrape.utils import utc
 
 DB_FILE = "/tmp/twscrape_test_queue_client.db"
 URL = "https://example.com/api"
@@ -14,6 +16,18 @@ CF = tuple[AccountsPool, QueueClient]
 async def get_locked(pool: AccountsPool) -> set[str]:
     rep = await pool.get_all()
     return {x.username for x in rep if x.locks.get("SearchTimeline", None) is not None}
+
+
+async def _parked(pool: AccountsPool, queue: str = "SearchTimeline") -> set[str]:
+    """Accounts taken off the queue for longer than any pick-time lock lasts: suspended on
+    it (-1), or locked more than a minute ahead."""
+    in_a_minute = utc.now() + timedelta(seconds=60)
+    out = set()
+    for acc in await pool.get_all():
+        lock = acc.locks.get(queue)
+        if lock == -1 or (isinstance(lock, datetime) and lock > in_a_minute):
+            out.add(acc.username)
+    return out
 
 
 async def test_lock_account_when_used(httpx_mock: HTTPXMock, client_fixture):
@@ -36,10 +50,10 @@ async def test_lock_account_when_used(httpx_mock: HTTPXMock, client_fixture):
     assert len(locked) == 1
     assert "user1" in locked
 
-    # unlock on exit
+    # on exit the account keeps what is left of its pick-time lock (AccountsPool.release)
     await client.__aexit__(None, None, None)
     locked = await get_locked(pool)
-    assert len(locked) == 0
+    assert locked == {"user1"}
 
 
 async def test_do_not_switch_account_on_200(httpx_mock: HTTPXMock, client_fixture: CF):
@@ -61,10 +75,10 @@ async def test_do_not_switch_account_on_200(httpx_mock: HTTPXMock, client_fixtur
     locked2 = await get_locked(pool)
     assert locked1 == locked2
 
-    # unlock on exit
+    # still locked on exit, until the pick-time lock runs out
     await client.__aexit__(None, None, None)
     locked3 = await get_locked(pool)
-    assert len(locked3) == 0
+    assert locked3 == locked1
 
 
 async def test_switch_acc_on_http_error(httpx_mock: HTTPXMock, client_fixture: CF):
@@ -86,11 +100,12 @@ async def test_switch_acc_on_http_error(httpx_mock: HTTPXMock, client_fixture: C
     locked2 = await get_locked(pool)
     assert len(locked2) == 2
 
-    # unlock on exit (failed account still should locked)
+    # on exit the failed account stays deactivated (bodyless-error 403), and the one that
+    # answered keeps its pick-time lock until it runs out
     await client.__aexit__(None, None, None)
     locked3 = await get_locked(pool)
-    assert len(locked3) == 1
-    assert locked1 == locked3  # failed account locked
+    assert locked3 == {"user1", "user2"}
+    assert {a.username for a in await pool.get_all() if a.active} == {"user2"}
 
 
 async def test_retry_with_same_acc_on_network_error(httpx_mock: HTTPXMock, client_fixture: CF):
@@ -214,7 +229,7 @@ async def test_timeline_internal_error_parks_account_and_uses_next(
         rep = await client.get(URL)
 
     assert rep is not None and rep.json() == {"foo": "bar"}
-    assert await get_locked(pool) == {"user1"}  # parked on this queue
+    assert await _parked(pool) == {"user1"}  # parked on this queue
     assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
 
 
@@ -303,7 +318,7 @@ async def test_product_disabled_parks_account_and_uses_next(
         rep = await client.get(URL)
 
     assert rep is not None and rep.json() == {"foo": "bar"}
-    assert await get_locked(pool) == {"user1"}  # parked on this queue, not deactivated
+    assert await _parked(pool) == {"user1"}  # parked on this queue, not deactivated
     assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
 
 
@@ -405,7 +420,7 @@ async def test_error_on_timeline_path_with_user_around_it_is_a_failure(
         rep = await client.get(URL)
 
     assert rep.json() == {"foo": "bar"}
-    assert await get_locked(pool) == {"user1"}
+    assert getattr(rep, "__username") == "user2"  # retried on the next account
 
 
 async def test_error_with_content_is_kept(httpx_mock: HTTPXMock, client_fixture: CF):
@@ -449,6 +464,58 @@ async def test_missing_status_is_a_genuine_not_found(httpx_mock: HTTPXMock, clie
         rep = await client.get(URL)
 
     assert rep.json() == body
+
+
+# -- an account's pick-time lock outlives its query (AccountsPool.release) ----------------
+
+
+async def test_account_is_not_handed_out_again_right_after_a_short_query(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """It was unlocked on exit, so back-to-back short queries all ran on the first account:
+    28 searches from one account in under 100 seconds on 2026-12-14."""
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    async with QueueClient(pool, "SearchTimeline") as client:
+        first = await client.get(URL)
+    async with QueueClient(pool, "SearchTimeline") as client:
+        second = await client.get(URL)
+
+    assert getattr(first, "__username") == "user1"
+    assert getattr(second, "__username") == "user2"  # user1's spread has not run out
+    assert await pool.get_for_queue("SearchTimeline") is None  # nor has user2's
+
+
+async def test_a_finished_query_leaves_other_endpoints_free(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    async with QueueClient(pool, "SearchTimeline") as client:
+        await client.get(URL)
+    async with QueueClient(pool, "UserTweetsAndReplies") as client:
+        rep = await client.get(URL)
+
+    assert getattr(rep, "__username") == "user1"  # locked on search only
+
+
+async def test_finishing_a_query_does_not_clear_a_suspension(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """Another query on the same account can suspend it on the queue while this one runs;
+    the plain unlock on exit wiped that."""
+    pool, client = client_fixture
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    async with client:
+        await client.get(URL)
+        await pool.suspend("user1", "SearchTimeline")
+
+    assert await _lock_on(pool, "user1") == -1
 
 
 # -- refused accounts are suspended on that endpoint (-1), never deactivated --------------
@@ -509,6 +576,74 @@ async def test_product_disabled_suspends_the_account_on_that_endpoint(
         await client.get(URL)
 
     assert await _lock_on(pool, "user1") == -1
+    assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
+
+
+# What a suspended account sent on a timeline request (2026-12-14), with a 403.
+ACCOUNT_SUSPENDED = {
+    "errors": [
+        {
+            "code": 64,
+            "message": "Your account is suspended and is not permitted to access this feature.",
+        }
+    ]
+}
+
+
+async def test_account_suspended_suspends_the_account_on_that_endpoint(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """It was retried on the next account with this one left in rotation."""
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    async with QueueClient(pool, "UserTweetsAndReplies") as client:
+        rep = await client.get(URL)
+
+    assert rep is not None and rep.json() == {"foo": "bar"}
+    assert getattr(rep, "__username") == "user2"
+    assert await _lock_on(pool, "user1", "UserTweetsAndReplies") == -1
+    assert await _lock_on(pool, "user1", "SearchTimeline") is None  # that endpoint only
+    assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
+
+
+async def test_account_suspended_is_not_handed_out_again(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """One refusal per account: the next query on that endpoint goes straight to user2."""
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+    for _ in range(3):
+        httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    for _ in range(3):
+        async with QueueClient(pool, "UserTweetsAndReplies") as client:
+            rep = await client.get(URL)
+        assert getattr(rep, "__username") == "user2"
+        await pool.unlock("user2", "UserTweetsAndReplies")  # as if its spread had run out
+
+    assert len(httpx_mock.get_requests()) == 4  # user1 was asked once
+
+
+async def test_account_suspended_from_every_account_fails_with_no_account(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """No in-a-row limit: each account is suspended on the endpoint, then the pool is out."""
+    import pytest
+
+    from twscrape.accounts_pool import NoAccountError
+
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+
+    with pytest.raises(NoAccountError):
+        async with QueueClient(pool, "UserTweetsAndReplies") as client:
+            await client.get(URL)
+
+    for name in ("user1", "user2"):
+        assert await _lock_on(pool, name, "UserTweetsAndReplies") == -1
     assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
 
 

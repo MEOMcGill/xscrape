@@ -40,7 +40,8 @@ class AccountsPool:
     _order_by: str = "username"
 
     # Endpoint-specific rate limit spread (in seconds)
-    # These define the mean delay before an account can be reused for each endpoint
+    # These define the mean delay before an account can be reused for each endpoint. The
+    # delay runs from the moment the account is picked and outlives the query (release()).
     endpoint_to_spread: dict[str, int] = {
         "SearchTimeline": 18,
         "UserTweets": 25,
@@ -287,8 +288,9 @@ class AccountsPool:
     async def suspend(self, username: str, queue: str, req_count=0):
         """Take the account off one endpoint for good: its lock on `queue` becomes -1, which
         never expires. X refuses suspended and search-gated accounts an endpoint (empty 404,
-        or 200 "ProductDisabled") while their other endpoints keep working, so the account
-        stays active. Cleared only by hand (`twscrape reset_locks` clears every lock)."""
+        200 "ProductDisabled", or 403 "(64) Your account is suspended") while their other
+        endpoints may keep working, so the account stays active. Cleared only by hand
+        (`twscrape reset_locks` clears every lock)."""
         qs = f"""
         UPDATE accounts SET
             locks = json_set(locks, '$.{queue}', {SUSPENDED_ON_QUEUE}),
@@ -302,6 +304,34 @@ class AccountsPool:
         qs = f"""
         UPDATE accounts SET
             locks = json_remove(locks, '$.{queue}'),
+            stats = json_set(stats, '$.{queue}', COALESCE(json_extract(stats, '$.{queue}'), 0) + {req_count}),
+            last_used = datetime({utc.ts()}, 'unixepoch')
+        WHERE username = :username
+        """
+        await execute(self._db_file, qs, {"username": username})
+
+    async def release(self, username: str, queue: str, req_count=0):
+        """Hand the account back after a query, keeping its lock on `queue` until it runs out.
+
+        The lock set when the account was picked (endpoint_to_spread) is what spaces an
+        account's queries on an endpoint, and unlock() removed it the moment the query
+        ended. A query shorter than the spread therefore freed its account at once: a
+        `from:handle` search over an empty date range returns in under a second, so the
+        18 s spread on SearchTimeline held for none of them. Measured 2026-12-14, a
+        timeline backfill with five search-capable accounts: one made 28 searches in under
+        100 seconds, and X locked two of the five (error 326) within two minutes.
+
+        An expired lock is cleared, as before. A lock still in the future is left alone --
+        the rest of the pick-time spread, or a rate-limit lock another query on the same
+        account set meanwhile -- and so is a suspension (-1), which unlock() would wipe."""
+        qs = f"""
+        UPDATE accounts SET
+            locks = CASE
+                WHEN json_type(locks, '$.{queue}') = 'text'
+                    AND json_extract(locks, '$.{queue}') <= datetime('now')
+                THEN json_remove(locks, '$.{queue}')
+                ELSE locks
+            END,
             stats = json_set(stats, '$.{queue}', COALESCE(json_extract(stats, '$.{queue}'), 0) + {req_count}),
             last_used = datetime({utc.ts()}, 'unixepoch')
         WHERE username = :username
