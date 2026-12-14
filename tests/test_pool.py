@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from twscrape.accounts_pool import AccountsPool
 from twscrape.utils import utc
 
@@ -132,6 +134,48 @@ async def test_account_unlock(pool_mock: AccountsPool):
 
     acc = await pool_mock.get(acc.username)
     assert int(acc.locks[Q].timestamp()) == end_time
+
+
+async def test_release_keeps_the_lock_until_it_runs_out(pool_mock: AccountsPool):
+    Q = "SearchTimeline"
+
+    await pool_mock.add_account("user1", "pass1", "email1", "email_pass1")
+    await pool_mock.set_active("user1", True)
+    acc = await pool_mock.get_for_queue(Q)
+    assert acc is not None
+    picked_until = acc.locks[Q]
+
+    # handed back at once: the pick-time lock stays, and the requests are counted
+    await pool_mock.release("user1", Q, req_count=3)
+    acc = await pool_mock.get("user1")
+    assert acc.locks[Q] == picked_until
+    assert acc.stats[Q] == 3
+    assert await pool_mock.get_for_queue(Q) is None
+
+    # a lock that has run out is cleared, and the account is available again
+    await pool_mock.lock_until("user1", Q, utc.ts() - 5)
+    await pool_mock.release("user1", Q)
+    assert Q not in (await pool_mock.get("user1")).locks
+    assert await pool_mock.get_for_queue(Q) is not None
+
+
+async def test_release_leaves_later_locks_and_suspensions(pool_mock: AccountsPool):
+    Q = "SearchTimeline"
+
+    await pool_mock.add_account("user1", "pass1", "email1", "email_pass1")
+    await pool_mock.set_active("user1", True)
+
+    # a rate-limit lock set while the query ran
+    reset_at = utc.ts() + 900
+    await pool_mock.lock_until("user1", Q, reset_at)
+    await pool_mock.release("user1", Q)
+    lock = (await pool_mock.get("user1")).locks[Q]
+    assert isinstance(lock, datetime) and int(lock.timestamp()) == reset_at
+
+    # a suspension on the queue
+    await pool_mock.suspend("user1", Q)
+    await pool_mock.release("user1", Q)
+    assert (await pool_mock.get("user1")).locks[Q] == -1
 
 
 async def test_get_stats(pool_mock: AccountsPool):

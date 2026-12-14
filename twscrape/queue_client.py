@@ -326,7 +326,9 @@ class QueueClient:
             await self.pool.lock_until(ctx.acc.username, self.queue, reset_at, ctx.req_count)
             return
 
-        await self.pool.unlock(ctx.acc.username, self.queue, ctx.req_count)
+        # release, not unlock: what is left of the pick-time lock keeps spacing this
+        # account's queries on this queue (see AccountsPool.release)
+        await self.pool.release(ctx.acc.username, self.queue, ctx.req_count)
 
     async def _rotate_ctx(self):
         """Swap to a different account while keeping the HTTP client (and its TCP/TLS
