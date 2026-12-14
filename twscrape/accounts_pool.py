@@ -287,8 +287,9 @@ class AccountsPool:
     async def suspend(self, username: str, queue: str, req_count=0):
         """Take the account off one endpoint for good: its lock on `queue` becomes -1, which
         never expires. X refuses suspended and search-gated accounts an endpoint (empty 404,
-        or 200 "ProductDisabled") while their other endpoints keep working, so the account
-        stays active. Cleared only by hand (`twscrape reset_locks` clears every lock)."""
+        200 "ProductDisabled", or 403 "(64) Your account is suspended") while their other
+        endpoints may keep working, so the account stays active. Cleared only by hand
+        (`twscrape reset_locks` clears every lock)."""
         qs = f"""
         UPDATE accounts SET
             locks = json_set(locks, '$.{queue}', {SUSPENDED_ON_QUEUE}),

@@ -512,6 +512,74 @@ async def test_product_disabled_suspends_the_account_on_that_endpoint(
     assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
 
 
+# What a suspended account sent on a timeline request (2026-12-14), with a 403.
+ACCOUNT_SUSPENDED = {
+    "errors": [
+        {
+            "code": 64,
+            "message": "Your account is suspended and is not permitted to access this feature.",
+        }
+    ]
+}
+
+
+async def test_account_suspended_suspends_the_account_on_that_endpoint(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """It was retried on the next account with this one left in rotation."""
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+    httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    async with QueueClient(pool, "UserTweetsAndReplies") as client:
+        rep = await client.get(URL)
+
+    assert rep is not None and rep.json() == {"foo": "bar"}
+    assert getattr(rep, "__username") == "user2"
+    assert await _lock_on(pool, "user1", "UserTweetsAndReplies") == -1
+    assert await _lock_on(pool, "user1", "SearchTimeline") is None  # that endpoint only
+    assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
+
+
+async def test_account_suspended_is_not_handed_out_again(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """One refusal per account: the next query on that endpoint goes straight to user2."""
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+    for _ in range(3):
+        httpx_mock.add_response(url=URL, json={"foo": "bar"}, status_code=200)
+
+    for _ in range(3):
+        async with QueueClient(pool, "UserTweetsAndReplies") as client:
+            rep = await client.get(URL)
+        assert getattr(rep, "__username") == "user2"
+        await pool.unlock("user2", "UserTweetsAndReplies")  # as if its spread had run out
+
+    assert len(httpx_mock.get_requests()) == 4  # user1 was asked once
+
+
+async def test_account_suspended_from_every_account_fails_with_no_account(
+    httpx_mock: HTTPXMock, client_fixture: CF
+):
+    """No in-a-row limit: each account is suspended on the endpoint, then the pool is out."""
+    import pytest
+
+    from twscrape.accounts_pool import NoAccountError
+
+    pool, _ = client_fixture
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+    httpx_mock.add_response(url=URL, json=ACCOUNT_SUSPENDED, status_code=403)
+
+    with pytest.raises(NoAccountError):
+        async with QueueClient(pool, "UserTweetsAndReplies") as client:
+            await client.get(URL)
+
+    for name in ("user1", "user2"):
+        assert await _lock_on(pool, name, "UserTweetsAndReplies") == -1
+    assert {a.username for a in await pool.get_all() if a.active} == {"user1", "user2"}
+
+
 async def test_suspended_account_is_skipped_on_that_endpoint_only(
     httpx_mock: HTTPXMock, client_fixture: CF
 ):

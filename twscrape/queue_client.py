@@ -40,6 +40,10 @@ XCLID_ACCOUNT_MAX = 5
 # one of those two. Short parks sent them back to be refused all week (8,656 ProductDisabled
 # refusals in one crawl, 11-24/25). Once every account is suspended on an endpoint, the
 # pool's "no active accounts" check stops the query instead of waiting.
+#
+# Since 2026-12 X also refuses those accounts timelines, and says why: 403 "(64) Your
+# account is suspended and is not permitted to access this feature". Same treatment, on
+# whichever endpoint says it (see _check_rep).
 
 
 class HandledError(Exception): ...
@@ -414,6 +418,23 @@ class QueueClient:
         if err_msg.startswith("(32) Could not authenticate you"):
             logger.warning(f"Session expired or banned: {log_msg}")
             await self._close_ctx(-1, inactive=True, msg=err_msg)
+            raise HandledError()
+
+        # "(64) Your account is suspended and is not permitted to access this feature", 403:
+        # X has suspended the account and refuses it this endpoint. It carries no content, so
+        # it used to reach NoContentError below: retried on the next account with this one
+        # left in rotation, to be refused again. Measured 2026-12-14, a timeline run on a
+        # pool where 79 of 93 active accounts were suspended: 32 of 33 requests refused this
+        # way, 27 of them on one account, nothing collected. Take the account off this
+        # endpoint for good (AccountsPool.suspend) and retry on the next. No in-a-row limit,
+        # unlike the empty 404 and ProductDisabled: this message names the account, not the
+        # endpoint, and each account can only be suspended here once, so the retries end at
+        # NoAccountError when the pool runs out. Not deactivated: X answers per endpoint (the
+        # account refused 27 times on UserTweetsAndReplies still got a 200 from
+        # UserByScreenName that evening), so only the endpoint that said it is closed.
+        if "(64) Your account is suspended" in err_msg:
+            logger.warning(f"Account suspended by X, suspended on {self.queue}: {log_msg}")
+            await self._close_ctx(suspend=True)
             raise HandledError()
 
         if err_msg == "OK" and rep.status_code == 403:
